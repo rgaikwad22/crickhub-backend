@@ -57,17 +57,27 @@ model User {
 // undo history) as JSON. Kept as one document for now since the scoring
 // rules are still evolving; can be normalized into dedicated
 // innings/deliveries tables later without changing the REST API shape.
+// teamA/teamB stay as plain-text name snapshots (used by the scoring
+// engine and shown even if a linked team/ground is later renamed or
+// deleted); teamAId/teamBId/groundId are optional links to the real
+// Team/Ground records, used to auto-fill players and show a venue.
 model Match {
   id        Int      @id @default(autoincrement())
   userId    Int      @map("user_id")
   teamA     String   @map("team_a") @db.VarChar(100)
   teamB     String   @map("team_b") @db.VarChar(100)
+  teamAId   Int?     @map("team_a_id")
+  teamBId   Int?     @map("team_b_id")
+  groundId  Int?     @map("ground_id")
   overs     Int
   screen    String   @default("toss") @db.VarChar(30)
   state     Json
   createdAt DateTime @default(now()) @map("created_at")
   updatedAt DateTime @updatedAt @map("updated_at")
   user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  teamARef  Team?    @relation("MatchTeamA", fields: [teamAId], references: [id], onDelete: SetNull)
+  teamBRef  Team?    @relation("MatchTeamB", fields: [teamBId], references: [id], onDelete: SetNull)
+  ground    Ground?  @relation(fields: [groundId], references: [id], onDelete: SetNull)
 
   @@map("crickhub_matches_matches")
 }
@@ -81,6 +91,8 @@ model Team {
   members   TeamMember[]
   createdAt DateTime     @default(now()) @map("created_at")
   updatedAt DateTime     @updatedAt @map("updated_at")
+  matchesAsTeamA Match[] @relation("MatchTeamA")
+  matchesAsTeamB Match[] @relation("MatchTeamB")
 
   @@map("crickhub_teams_teams")
 }
@@ -156,6 +168,7 @@ model Ground {
   createdBy    User     @relation("GroundCreator", fields: [createdById], references: [id], onDelete: Cascade)
   createdAt    DateTime @default(now()) @map("created_at")
   updatedAt    DateTime @updatedAt @map("updated_at")
+  matches Match[]
 
   @@map("crickhub_grounds_grounds")
 }

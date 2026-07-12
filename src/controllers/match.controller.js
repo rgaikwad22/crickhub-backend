@@ -6,6 +6,10 @@ function toApiMatch(row) {
     id: row.id,
     teamA: row.teamA,
     teamB: row.teamB,
+    teamAId: row.teamAId,
+    teamBId: row.teamBId,
+    groundId: row.groundId,
+    groundName: row.ground ? row.ground.name : null,
     overs: row.overs,
     screen: row.screen,
     createdAt: row.createdAt,
@@ -15,29 +19,89 @@ function toApiMatch(row) {
 }
 
 async function getOwnedMatch(matchId, userId) {
-  return prisma.match.findFirst({ where: { id: matchId, userId } });
+  return prisma.match.findFirst({ where: { id: matchId, userId }, include: { ground: true } });
 }
 
 async function listMatches(req, res) {
   const rows = await prisma.match.findMany({
     where: { userId: req.user.id },
+    include: { ground: true },
     orderBy: { updatedAt: 'desc' }
   });
   return res.json({ matches: rows.map(toApiMatch) });
 }
 
+// Resolves a request body into the fields the match engine and Prisma
+// need. If teamAId/teamBId are given, the team's name and active roster
+// are pulled from the database and override any free-text teamA/playersA
+// - so once a real team is linked, its actual name and current players
+// are always what gets used, not stale text the user typed.
+async function resolveTeamSide(teamId) {
+  if (!teamId) return null;
+  const team = await prisma.team.findUnique({
+    where: { id: Number(teamId) },
+    include: { members: { where: { status: 'ACTIVE' }, include: { user: true } } }
+  });
+  if (!team) return { notFound: true };
+  return {
+    id: team.id,
+    name: team.name,
+    players: team.members.map((m) => m.user.name)
+  };
+}
+
 async function createMatch(req, res) {
   try {
-    const state = engine.createMatch(req.body);
+    const { teamAId, teamBId, groundId, overs } = req.body;
+    let teamA = req.body.teamA;
+    let teamB = req.body.teamB;
+    let playersA = req.body.playersA;
+    let playersB = req.body.playersB;
+    let resolvedTeamAId = null;
+    let resolvedTeamBId = null;
+    let resolvedGroundId = null;
+
+    if (teamAId) {
+      const side = await resolveTeamSide(teamAId);
+      if (!side || side.notFound) return res.status(404).json({ error: 'Team A not found.' });
+      teamA = side.name;
+      playersA = side.players;
+      resolvedTeamAId = side.id;
+    }
+
+    if (teamBId) {
+      const side = await resolveTeamSide(teamBId);
+      if (!side || side.notFound) return res.status(404).json({ error: 'Team B not found.' });
+      teamB = side.name;
+      playersB = side.players;
+      resolvedTeamBId = side.id;
+    }
+
+    if (resolvedTeamAId && resolvedTeamBId && resolvedTeamAId === resolvedTeamBId) {
+      return res.status(400).json({ error: 'Team A and Team B must be different teams.' });
+    }
+
+    if (groundId) {
+      const ground = await prisma.ground.findUnique({ where: { id: Number(groundId) } });
+      if (!ground) return res.status(404).json({ error: 'Ground not found.' });
+      resolvedGroundId = ground.id;
+    }
+
+    const state = engine.createMatch({ teamA, teamB, playersA, playersB, overs });
+
     const row = await prisma.match.create({
       data: {
         userId: req.user.id,
         teamA: state.teamA,
         teamB: state.teamB,
+        teamAId: resolvedTeamAId,
+        teamBId: resolvedTeamBId,
+        groundId: resolvedGroundId,
         overs: state.overs,
         screen: state.screen,
         state
-      }
+      },
+      include: { ground: true }
     });
     return res.status(201).json({ match: toApiMatch(row) });
   } catch (err) {
@@ -60,7 +124,8 @@ async function withEngine(req, res, fn) {
     const nextState = fn(row.state);
     const updated = await prisma.match.update({
       where: { id: matchId },
-      data: { state: nextState, screen: nextState.screen }
+      data: { state: nextState, screen: nextState.screen },
+      include: { ground: true }
     });
     return res.json({ match: toApiMatch(updated) });
   } catch (err) {
