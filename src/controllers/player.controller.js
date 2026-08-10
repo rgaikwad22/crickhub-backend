@@ -10,6 +10,72 @@ function toApiProfile(p) {
   };
 }
 
+// New linked-team matches record immutable delivery rows with player IDs.
+// This is the authoritative source for their career stats; older matches
+// still use the JSON fallback below until they are replayed or migrated.
+async function computeNormalizedStats(userId) {
+  const deliveries = await prisma.delivery.findMany({
+    where: { OR: [{ strikerUserId: userId }, { bowlerUserId: userId }] },
+    orderBy: [{ matchId: 'asc' }, { innings: 'asc' }, { sequence: 'asc' }]
+  });
+  if (!deliveries.length) return null;
+
+  const totals = {
+    matchIds: new Set(), runs: 0, ballsFaced: 0, fours: 0, sixes: 0,
+    dismissals: 0, highestScore: 0, wickets: 0, runsConceded: 0, ballsBowled: 0,
+    battingInnings: new Map(), bowlingInnings: new Map()
+  };
+
+  for (const delivery of deliveries) {
+    totals.matchIds.add(delivery.matchId);
+    const key = `${delivery.matchId}:${delivery.innings}`;
+    if (delivery.strikerUserId === userId) {
+      totals.runs += delivery.runsOffBat;
+      if (delivery.isLegal) totals.ballsFaced += 1;
+      if (delivery.runsOffBat === 4) totals.fours += 1;
+      if (delivery.runsOffBat === 6) totals.sixes += 1;
+      if (delivery.isWicket) totals.dismissals += 1;
+      totals.battingInnings.set(key, (totals.battingInnings.get(key) || 0) + delivery.runsOffBat);
+    }
+    if (delivery.bowlerUserId === userId) {
+      totals.runsConceded += delivery.bowlerRuns;
+      if (delivery.isLegal) totals.ballsBowled += 1;
+      const current = totals.bowlingInnings.get(key) || { wickets: 0, runs: 0 };
+      current.runs += delivery.bowlerRuns;
+      if (delivery.isWicket && delivery.dismissal !== 'Run out') {
+        totals.wickets += 1;
+        current.wickets += 1;
+      }
+      totals.bowlingInnings.set(key, current);
+    }
+  }
+
+  for (const score of totals.battingInnings.values()) totals.highestScore = Math.max(totals.highestScore, score);
+  let bestBowling = null;
+  for (const figures of totals.bowlingInnings.values()) {
+    if (!bestBowling || figures.wickets > bestBowling.wickets || (figures.wickets === bestBowling.wickets && figures.runs < bestBowling.runs)) {
+      bestBowling = figures;
+    }
+  }
+
+  return {
+    matches: totals.matchIds.size,
+    runs: totals.runs,
+    ballsFaced: totals.ballsFaced,
+    fours: totals.fours,
+    sixes: totals.sixes,
+    highestScore: totals.highestScore,
+    battingAverage: totals.dismissals > 0 ? Number((totals.runs / totals.dismissals).toFixed(2)) : null,
+    strikeRate: totals.ballsFaced > 0 ? Number(((totals.runs / totals.ballsFaced) * 100).toFixed(2)) : null,
+    wickets: totals.wickets,
+    runsConceded: totals.runsConceded,
+    ballsBowled: totals.ballsBowled,
+    economy: totals.ballsBowled > 0 ? Number((totals.runsConceded / (totals.ballsBowled / 6)).toFixed(2)) : null,
+    bestBowling: bestBowling ? `${bestBowling.wickets}/${bestBowling.runs}` : null,
+    source: 'deliveries'
+  };
+}
+
 // Match state stores batting/bowling entries keyed by player *name*, not
 // by user id, because matches aren't linked to real Team/Player records
 // yet (that's a follow-up once Match Management is rebuilt). So these
@@ -17,7 +83,7 @@ function toApiProfile(p) {
 // entries whose name exactly matches the player's account name - a
 // reasonable stand-in for now, not a substitute for real cross-team
 // career stats once matches reference actual players.
-async function computeStats(userId, playerName) {
+async function computeLegacyStats(userId, playerName) {
   const matches = await prisma.match.findMany({ where: { userId } });
 
   const totals = {
@@ -83,7 +149,8 @@ async function computeStats(userId, playerName) {
     runsConceded: totals.runsConceded,
     ballsBowled: totals.ballsBowled,
     economy: totals.ballsBowled > 0 ? Number((totals.runsConceded / (totals.ballsBowled / 6)).toFixed(2)) : null,
-    bestBowling: totals.bestBowling ? `${totals.bestBowling.wickets}/${totals.bestBowling.runs}` : null
+    bestBowling: totals.bestBowling ? `${totals.bestBowling.wickets}/${totals.bestBowling.runs}` : null,
+    source: 'legacy-state'
   };
 }
 
@@ -96,7 +163,7 @@ async function getPlayer(req, res) {
   if (!user) return res.status(404).json({ error: 'Player not found.' });
 
   const profile = await prisma.playerProfile.findUnique({ where: { userId } });
-  const stats = await computeStats(userId, user.name);
+  const stats = (await computeNormalizedStats(userId)) || (await computeLegacyStats(userId, user.name));
 
   return res.json({ user, profile: toApiProfile(profile), stats });
 }

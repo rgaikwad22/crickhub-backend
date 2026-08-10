@@ -46,8 +46,55 @@ async function resolveTeamSide(teamId) {
   return {
     id: team.id,
     name: team.name,
-    players: team.members.map((m) => m.user.name)
+    players: team.members.map((m) => m.user.name),
+    roster: team.members.map((m) => ({ name: m.user.name, userId: m.userId }))
   };
+}
+
+function playerSnapshots(players, side, roster = []) {
+  return players.map((name) => ({
+    name,
+    side,
+    userId: roster.find((player) => player.name === name)?.userId || null
+  }));
+}
+
+async function createDelivery(tx, matchId, state, payload) {
+  const inn = state.inn;
+  const battingSide = state.innings === 1
+    ? state.battingFirst
+    : state.battingFirst === 'A' ? 'B' : 'A';
+  const bowlingSide = battingSide === 'A' ? 'B' : 'A';
+  const strikerName = inn.battingPlayers[inn.strikerIdx];
+  const bowlerName = inn.currentBowler;
+  const [striker, bowler, sequence] = await Promise.all([
+    tx.matchPlayer.findFirst({ where: { matchId, side: battingSide, name: strikerName }, select: { userId: true } }),
+    tx.matchPlayer.findFirst({ where: { matchId, side: bowlingSide, name: bowlerName }, select: { userId: true } }),
+    tx.delivery.count({ where: { matchId, innings: state.innings } })
+  ]);
+  const runsOffBat = payload.type === 'run' ? Number(payload.runs) : 0;
+  const extras = ['wide', 'noball', 'bye', 'legbye'].includes(payload.type) ? 1 : 0;
+
+  return tx.delivery.create({
+    data: {
+      matchId,
+      innings: state.innings,
+      sequence: sequence + 1,
+      overNumber: Math.floor(inn.legalBalls / 6) + 1,
+      ballInOver: (inn.legalBalls % 6) + 1,
+      strikerName,
+      strikerUserId: striker?.userId || null,
+      bowlerName,
+      bowlerUserId: bowler?.userId || null,
+      type: payload.type,
+      runsOffBat,
+      extras,
+      bowlerRuns: payload.type === 'run' || payload.type === 'wide' || payload.type === 'noball' ? runsOffBat + extras : 0,
+      isLegal: !['wide', 'noball'].includes(payload.type),
+      dismissal: payload.dismissal || null,
+      isWicket: payload.type === 'wicket'
+    }
+  });
 }
 
 async function createMatch(req, res) {
@@ -60,12 +107,15 @@ async function createMatch(req, res) {
     let resolvedTeamAId = null;
     let resolvedTeamBId = null;
     let resolvedGroundId = null;
+    let rosterA = [];
+    let rosterB = [];
 
     if (teamAId) {
       const side = await resolveTeamSide(teamAId);
       if (!side || side.notFound) return res.status(404).json({ error: 'Team A not found.' });
       teamA = side.name;
       playersA = side.players;
+      rosterA = side.roster;
       resolvedTeamAId = side.id;
     }
 
@@ -74,6 +124,7 @@ async function createMatch(req, res) {
       if (!side || side.notFound) return res.status(404).json({ error: 'Team B not found.' });
       teamB = side.name;
       playersB = side.players;
+      rosterB = side.roster;
       resolvedTeamBId = side.id;
     }
 
@@ -89,8 +140,9 @@ async function createMatch(req, res) {
 
     const state = engine.createMatch({ teamA, teamB, playersA, playersB, overs });
 
-    const row = await prisma.match.create({
-      data: {
+    const row = await prisma.$transaction(async (tx) => {
+      const match = await tx.match.create({
+        data: {
         userId: req.user.id,
         teamA: state.teamA,
         teamB: state.teamB,
@@ -99,9 +151,17 @@ async function createMatch(req, res) {
         groundId: resolvedGroundId,
         overs: state.overs,
         screen: state.screen,
-        state
-      },
-      include: { ground: true }
+          state
+        },
+        include: { ground: true }
+      });
+      await tx.matchPlayer.createMany({
+        data: [
+          ...playerSnapshots(state.playersA, 'A', rosterA),
+          ...playerSnapshots(state.playersB, 'B', rosterB)
+        ].map((player) => ({ ...player, matchId: match.id }))
+      });
+      return match;
     });
     return res.status(201).json({ match: toApiMatch(row) });
   } catch (err) {
@@ -115,17 +175,28 @@ async function getMatch(req, res) {
   return res.json({ match: toApiMatch(row) });
 }
 
-async function withEngine(req, res, fn) {
+async function withEngine(req, res, fn, deliveryAction = null) {
   try {
     const matchId = Number(req.params.id);
     const row = await getOwnedMatch(matchId, req.user.id);
     if (!row) return res.status(404).json({ error: 'Match not found.' });
 
     const nextState = fn(row.state);
-    const updated = await prisma.match.update({
-      where: { id: matchId },
-      data: { state: nextState, screen: nextState.screen },
-      include: { ground: true }
+    const updated = await prisma.$transaction(async (tx) => {
+      if (deliveryAction === 'ball') await createDelivery(tx, matchId, row.state, req.body);
+      if (deliveryAction === 'undo') {
+        const latest = await tx.delivery.findFirst({
+          where: { matchId, innings: row.state.innings },
+          orderBy: { sequence: 'desc' },
+          select: { id: true }
+        });
+        if (latest) await tx.delivery.delete({ where: { id: latest.id } });
+      }
+      return tx.match.update({
+        where: { id: matchId },
+        data: { state: nextState, screen: nextState.screen },
+        include: { ground: true }
+      });
     });
     return res.json({ match: toApiMatch(updated) });
   } catch (err) {
@@ -142,11 +213,11 @@ async function selectBowler(req, res) {
 }
 
 async function ball(req, res) {
-  return withEngine(req, res, (state) => engine.scoreBall(state, req.body));
+  return withEngine(req, res, (state) => engine.scoreBall(state, req.body), 'ball');
 }
 
 async function undoBall(req, res) {
-  return withEngine(req, res, (state) => engine.undo(state));
+  return withEngine(req, res, (state) => engine.undo(state), 'undo');
 }
 
 async function secondInnings(req, res) {

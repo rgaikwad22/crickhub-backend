@@ -78,8 +78,56 @@ model Match {
   teamARef  Team?    @relation("MatchTeamA", fields: [teamAId], references: [id], onDelete: SetNull)
   teamBRef  Team?    @relation("MatchTeamB", fields: [teamBId], references: [id], onDelete: SetNull)
   ground    Ground?  @relation(fields: [groundId], references: [id], onDelete: SetNull)
+  players   MatchPlayer[]
+  deliveries Delivery[]
 
   @@map("crickhub_matches_matches")
+}
+
+// A roster snapshot means historic scorecards remain correct even if a
+// user later leaves a team or changes their display name.
+model MatchPlayer {
+  id        Int      @id @default(autoincrement())
+  matchId   Int      @map("match_id")
+  userId    Int?     @map("user_id")
+  side      String   @db.Char(1)
+  name      String   @db.VarChar(100)
+  createdAt DateTime @default(now()) @map("created_at")
+  match     Match    @relation(fields: [matchId], references: [id], onDelete: Cascade)
+
+  @@unique([matchId, side, name])
+  @@index([userId])
+  @@map("crickhub_matches_players")
+}
+
+// Immutable ball-by-ball ledger. `state` remains the fast, backwards-
+// compatible live-scoring snapshot; these rows support statistics and
+// reporting without parsing that JSON document.
+model Delivery {
+  id            Int      @id @default(autoincrement())
+  matchId       Int      @map("match_id")
+  innings       Int
+  sequence      Int
+  overNumber    Int      @map("over_number")
+  ballInOver    Int      @map("ball_in_over")
+  strikerName   String   @map("striker_name") @db.VarChar(100)
+  strikerUserId Int?     @map("striker_user_id")
+  bowlerName    String   @map("bowler_name") @db.VarChar(100)
+  bowlerUserId  Int?     @map("bowler_user_id")
+  type          String   @db.VarChar(20)
+  runsOffBat    Int      @default(0) @map("runs_off_bat")
+  extras        Int      @default(0)
+  bowlerRuns    Int      @default(0) @map("bowler_runs")
+  isLegal       Boolean  @map("is_legal")
+  dismissal     String?  @db.VarChar(30)
+  isWicket      Boolean  @default(false) @map("is_wicket")
+  createdAt     DateTime @default(now()) @map("created_at")
+  match         Match    @relation(fields: [matchId], references: [id], onDelete: Cascade)
+
+  @@unique([matchId, innings, sequence])
+  @@index([strikerUserId])
+  @@index([bowlerUserId])
+  @@map("crickhub_matches_deliveries")
 }
 
 model Team {
