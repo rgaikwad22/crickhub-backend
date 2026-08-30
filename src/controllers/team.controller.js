@@ -13,10 +13,11 @@ function toApiTeam(team) {
       role: m.role,
       status: m.status,
       jerseyNo: m.jerseyNo,
-      userId: m.user.id,
-      name: m.user.name,
-      email: m.user.email,
-      avatarUrl: m.user.avatarUrl
+      userId: m.userId,
+      name: m.user?.name || m.playerName || 'Unnamed player',
+      email: m.user?.email || m.email || null,
+      avatarUrl: m.user?.avatarUrl || null,
+      linked: Boolean(m.userId)
     }))
   };
 }
@@ -114,19 +115,20 @@ async function addMember(req, res) {
   if (!(await requireAdmin(teamId, req.user.id))) {
     return res.status(403).json({ error: 'Only the team admin can add players.' });
   }
-  const { email, role, jerseyNo } = req.body;
-  if (!email) return res.status(400).json({ error: 'email is required.' });
+  const { name, email, role, jerseyNo } = req.body;
+  if (!name?.trim()) return res.status(400).json({ error: 'Player name is required.' });
 
-  const user = await prisma.user.findUnique({ where: { email } });
-  if (!user) return res.status(404).json({ error: 'No account found with that email yet.' });
+  const user = email ? await prisma.user.findUnique({ where: { email } }) : null;
 
-  const existing = await requireMembership(teamId, user.id);
+  const existing = user ? await requireMembership(teamId, user.id) : email ? await prisma.teamMember.findFirst({ where: { teamId, email, userId: null } }) : null;
   if (existing) return res.status(409).json({ error: 'That player is already on the team.' });
 
   const member = await prisma.teamMember.create({
     data: {
       teamId,
-      userId: user.id,
+      userId: user?.id || null,
+      playerName: user ? null : name.trim(),
+      email: user ? null : (email?.trim() || null),
       role: role === 'CAPTAIN' ? 'CAPTAIN' : 'PLAYER',
       status: 'ACTIVE',
       jerseyNo: jerseyNo || null
@@ -139,10 +141,11 @@ async function addMember(req, res) {
       role: member.role,
       status: member.status,
       jerseyNo: member.jerseyNo,
-      userId: member.user.id,
-      name: member.user.name,
-      email: member.user.email,
-      avatarUrl: member.user.avatarUrl
+      userId: member.userId,
+      name: member.user?.name || member.playerName || 'Unnamed player',
+      email: member.user?.email || member.email || null,
+      avatarUrl: member.user?.avatarUrl || null,
+      linked: Boolean(member.userId)
     }
   });
 }

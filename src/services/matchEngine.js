@@ -27,6 +27,9 @@ function freshInnings(battingTeam, bowlingTeam, battingPlayers, bowlingPlayers, 
     strikerIdx: 0,
     nonStrikerIdx: 1,
     nextBatsmanIdx: 2,
+    needOpeningBattersSelection: true,
+    needBatsmanSelection: false,
+    pendingBatsmanSlot: null,
     currentBowler: null,
     prevBowler: null,
     needBowlerSelection: true,
@@ -94,6 +97,7 @@ function selectBowler(state, name) {
   const s = clone(state);
   if (s.screen !== 'scoring') throw new Error('Match is not in a scoring state.');
   const inn = s.inn;
+  if (inn.needOpeningBattersSelection || inn.needBatsmanSelection) throw new Error('Select the batters before choosing a bowler.');
   if (!inn.needBowlerSelection) throw new Error('A bowler is already set for this over.');
   if (!inn.bowlingPlayers.includes(name)) throw new Error('That player is not in the bowling side.');
   if (name === inn.prevBowler) throw new Error('The same bowler cannot bowl consecutive overs.');
@@ -101,6 +105,38 @@ function selectBowler(state, name) {
   inn.currentBowler = name;
   inn.needBowlerSelection = false;
   inn.thisOver = [];
+  return s;
+}
+
+function selectOpeners(state, striker, nonStriker) {
+  const s = clone(state);
+  if (s.screen !== 'scoring') throw new Error('Match is not in a scoring state.');
+  const inn = s.inn;
+  if (!inn.needOpeningBattersSelection) throw new Error('Opening batters have already been selected.');
+  if (!inn.battingPlayers.includes(striker) || !inn.battingPlayers.includes(nonStriker) || striker === nonStriker) {
+    throw new Error('Choose two different players from the batting team.');
+  }
+  inn.strikerIdx = inn.battingPlayers.indexOf(striker);
+  inn.nonStrikerIdx = inn.battingPlayers.indexOf(nonStriker);
+  inn.nextBatsmanIdx = 0;
+  inn.needOpeningBattersSelection = false;
+  return s;
+}
+
+function selectNextBatsman(state, name) {
+  const s = clone(state);
+  if (s.screen !== 'scoring') throw new Error('Match is not in a scoring state.');
+  const inn = s.inn;
+  if (!inn.needBatsmanSelection || !['striker', 'nonStriker'].includes(inn.pendingBatsmanSlot)) {
+    throw new Error('A new batter is not required right now.');
+  }
+  const idx = inn.battingPlayers.indexOf(name);
+  if (idx < 0 || inn.batsmen[name].out || idx === inn.strikerIdx || idx === inn.nonStrikerIdx) {
+    throw new Error('Choose an available batter from the batting team.');
+  }
+  inn[inn.pendingBatsmanSlot === 'striker' ? 'strikerIdx' : 'nonStrikerIdx'] = idx;
+  inn.needBatsmanSelection = false;
+  inn.pendingBatsmanSlot = null;
   return s;
 }
 
@@ -166,6 +202,7 @@ function pushUndoSnapshot(inn) {
 
 function requireActiveBall(s) {
   if (s.screen !== 'scoring') throw new Error('Match is not in a scoring state.');
+  if (s.inn.needOpeningBattersSelection || s.inn.needBatsmanSelection) throw new Error('Select the required batter before scoring.');
   if (s.inn.needBowlerSelection) throw new Error('Select a bowler before scoring the next ball.');
 }
 
@@ -232,8 +269,20 @@ function scoreBall(state, payload) {
     if (dismissal !== 'Run out') bw.wickets += 1;
     inn.legalBalls += 1;
     inn.thisOver.push({ label: 'W', kind: 'wicket' });
-    bringNextBatsman(inn);
+    const dismissedIdx = inn.strikerIdx;
     checkOverComplete(inn);
+    checkInningsEnd(s);
+    if (s.screen === 'scoring') {
+      const hasAvailableBatter = inn.battingPlayers.some((player, idx) => idx !== inn.strikerIdx && idx !== inn.nonStrikerIdx && !inn.batsmen[player].out);
+      if (hasAvailableBatter) {
+        inn.needBatsmanSelection = true;
+        inn.pendingBatsmanSlot = inn.strikerIdx === dismissedIdx ? 'striker' : 'nonStriker';
+      } else {
+        inn.allOut = true;
+        checkInningsEnd(s);
+      }
+    }
+    return s;
   } else {
     throw new Error('Unknown ball type.');
   }
@@ -284,6 +333,8 @@ module.exports = {
   createMatch,
   doToss,
   selectBowler,
+  selectOpeners,
+  selectNextBatsman,
   scoreBall,
   undo,
   startSecondInnings,

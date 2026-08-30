@@ -1,7 +1,7 @@
 const prisma = require('../config/prisma');
 const engine = require('../services/matchEngine');
 
-function toApiMatch(row) {
+function toApiMatch(row, canScore = false) {
   return {
     id: row.id,
     teamA: row.teamA,
@@ -14,7 +14,8 @@ function toApiMatch(row) {
     screen: row.screen,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
-    state: row.state
+    state: row.state,
+    canScore
   };
 }
 
@@ -22,13 +23,39 @@ async function getOwnedMatch(matchId, userId) {
   return prisma.match.findFirst({ where: { id: matchId, userId }, include: { ground: true } });
 }
 
+// The owner can always score. For matches linked to real teams, either
+// team's admin or captain can score too; everyone else can still view the
+// live scorecard as a spectator.
+async function canScoreMatch(row, userId) {
+  if (row.userId === userId) return true;
+
+  const teamIds = [row.teamAId, row.teamBId].filter((id) => id !== null);
+  if (!teamIds.length) return false;
+
+  const [teamAdmin, captain] = await Promise.all([
+    prisma.team.findFirst({ where: { id: { in: teamIds }, adminId: userId }, select: { id: true } }),
+    prisma.teamMember.findFirst({
+      where: { teamId: { in: teamIds }, userId, status: 'ACTIVE', role: 'CAPTAIN' },
+      select: { id: true }
+    })
+  ]);
+  return Boolean(teamAdmin || captain);
+}
+
+async function toApiMatchForUser(row, userId) {
+  return toApiMatch(row, await canScoreMatch(row, userId));
+}
+
+function emitMatchUpdate(req, matchId) {
+  req.app.get('io')?.to(`match:${matchId}`).emit('match:update', { id: matchId });
+}
+
 async function listMatches(req, res) {
   const rows = await prisma.match.findMany({
-    where: { userId: req.user.id },
     include: { ground: true },
     orderBy: { updatedAt: 'desc' }
   });
-  return res.json({ matches: rows.map(toApiMatch) });
+  return res.json({ matches: await Promise.all(rows.map((row) => toApiMatchForUser(row, req.user.id))) });
 }
 
 // Resolves a request body into the fields the match engine and Prisma
@@ -113,6 +140,7 @@ async function createMatch(req, res) {
     if (teamAId) {
       const side = await resolveTeamSide(teamAId);
       if (!side || side.notFound) return res.status(404).json({ error: 'Team A not found.' });
+      if (side.players.length < 2) return res.status(400).json({ error: 'Team A needs at least two active players before it can be used in a match.' });
       teamA = side.name;
       playersA = side.players;
       rosterA = side.roster;
@@ -122,6 +150,7 @@ async function createMatch(req, res) {
     if (teamBId) {
       const side = await resolveTeamSide(teamBId);
       if (!side || side.notFound) return res.status(404).json({ error: 'Team B not found.' });
+      if (side.players.length < 2) return res.status(400).json({ error: 'Team B needs at least two active players before it can be used in a match.' });
       teamB = side.name;
       playersB = side.players;
       rosterB = side.roster;
@@ -163,23 +192,26 @@ async function createMatch(req, res) {
       });
       return match;
     });
-    return res.status(201).json({ match: toApiMatch(row) });
+    return res.status(201).json({ match: toApiMatch(row, true) });
   } catch (err) {
     return res.status(400).json({ error: err.message });
   }
 }
 
 async function getMatch(req, res) {
-  const row = await getOwnedMatch(Number(req.params.id), req.user.id);
+  const row = await prisma.match.findUnique({ where: { id: Number(req.params.id) }, include: { ground: true } });
   if (!row) return res.status(404).json({ error: 'Match not found.' });
-  return res.json({ match: toApiMatch(row) });
+  return res.json({ match: await toApiMatchForUser(row, req.user.id) });
 }
 
 async function withEngine(req, res, fn, deliveryAction = null) {
   try {
     const matchId = Number(req.params.id);
-    const row = await getOwnedMatch(matchId, req.user.id);
+    const row = await prisma.match.findUnique({ where: { id: matchId }, include: { ground: true } });
     if (!row) return res.status(404).json({ error: 'Match not found.' });
+    if (!(await canScoreMatch(row, req.user.id))) {
+      return res.status(403).json({ error: 'Only the match owner or a team admin/captain can score.' });
+    }
 
     const nextState = fn(row.state);
     const updated = await prisma.$transaction(async (tx) => {
@@ -198,7 +230,8 @@ async function withEngine(req, res, fn, deliveryAction = null) {
         include: { ground: true }
       });
     });
-    return res.json({ match: toApiMatch(updated) });
+    emitMatchUpdate(req, matchId);
+    return res.json({ match: await toApiMatchForUser(updated, req.user.id) });
   } catch (err) {
     return res.status(400).json({ error: err.message });
   }
@@ -210,6 +243,14 @@ async function toss(req, res) {
 
 async function selectBowler(req, res) {
   return withEngine(req, res, (state) => engine.selectBowler(state, req.body.name));
+}
+
+async function selectOpeners(req, res) {
+  return withEngine(req, res, (state) => engine.selectOpeners(state, req.body.striker, req.body.nonStriker));
+}
+
+async function selectNextBatsman(req, res) {
+  return withEngine(req, res, (state) => engine.selectNextBatsman(state, req.body.name));
 }
 
 async function ball(req, res) {
@@ -238,6 +279,8 @@ module.exports = {
   getMatch,
   toss,
   selectBowler,
+  selectOpeners,
+  selectNextBatsman,
   ball,
   undoBall,
   secondInnings,

@@ -36,6 +36,7 @@ async function register(req, res) {
     const created = await prisma.user.create({
       data: { name, email, passwordHash, role: chosenRole }
     });
+    await prisma.teamMember.updateMany({ where: { userId: null, email }, data: { userId: created.id, playerName: null } });
 
     const user = toPublicUser(created);
     const token = signToken(user);

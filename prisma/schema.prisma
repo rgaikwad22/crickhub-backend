@@ -33,6 +33,23 @@ enum MemberStatus {
   ACTIVE
 }
 
+enum TournamentFormat {
+  LEAGUE
+  KNOCKOUT
+}
+
+enum TournamentStatus {
+  DRAFT
+  ACTIVE
+  COMPLETED
+}
+
+enum FixtureStatus {
+  SCHEDULED
+  IN_PROGRESS
+  COMPLETED
+}
+
 model User {
   id           Int      @id @default(autoincrement())
   name         String   @db.VarChar(100)
@@ -49,6 +66,7 @@ model User {
   memberships   TeamMember[]
   playerProfile PlayerProfile?
   groundsAdded  Ground[]       @relation("GroundCreator")
+  tournaments   Tournament[]   @relation("TournamentOrganizer")
 
   @@map("crickhub_auth_users")
 }
@@ -80,6 +98,8 @@ model Match {
   ground    Ground?  @relation(fields: [groundId], references: [id], onDelete: SetNull)
   players   MatchPlayer[]
   deliveries Delivery[]
+  fixtureId  Int?     @unique @map("fixture_id")
+  fixture    TournamentFixture? @relation("FixtureMatch", fields: [fixtureId], references: [id], onDelete: SetNull)
 
   @@map("crickhub_matches_matches")
 }
@@ -141,8 +161,55 @@ model Team {
   updatedAt DateTime     @updatedAt @map("updated_at")
   matchesAsTeamA Match[] @relation("MatchTeamA")
   matchesAsTeamB Match[] @relation("MatchTeamB")
+  tournamentTeams TournamentTeam[]
+  fixturesAsTeamA TournamentFixture[] @relation("FixtureTeamA")
+  fixturesAsTeamB TournamentFixture[] @relation("FixtureTeamB")
 
   @@map("crickhub_teams_teams")
+}
+
+model Tournament {
+  id          Int              @id @default(autoincrement())
+  organizerId Int              @map("organizer_id")
+  name        String           @db.VarChar(150)
+  format      TournamentFormat @default(LEAGUE)
+  status      TournamentStatus @default(DRAFT)
+  startDate   DateTime?        @map("start_date")
+  description String?          @db.VarChar(500)
+  overs       Int              @default(5)
+  createdAt   DateTime         @default(now()) @map("created_at")
+  updatedAt   DateTime         @updatedAt @map("updated_at")
+  organizer   User             @relation("TournamentOrganizer", fields: [organizerId], references: [id], onDelete: Cascade)
+  teams       TournamentTeam[]
+  fixtures    TournamentFixture[]
+
+  @@map("crickhub_tournaments_tournaments")
+}
+
+model TournamentFixture {
+  id           Int           @id @default(autoincrement())
+  tournamentId Int           @map("tournament_id")
+  teamAId      Int           @map("team_a_id")
+  teamBId      Int           @map("team_b_id")
+  scheduledAt  DateTime?     @map("scheduled_at")
+  status       FixtureStatus @default(SCHEDULED)
+  tournament   Tournament    @relation(fields: [tournamentId], references: [id], onDelete: Cascade)
+  teamA        Team          @relation("FixtureTeamA", fields: [teamAId], references: [id])
+  teamB        Team          @relation("FixtureTeamB", fields: [teamBId], references: [id])
+  match        Match?        @relation("FixtureMatch")
+
+  @@map("crickhub_tournaments_fixtures")
+}
+
+model TournamentTeam {
+  id           Int        @id @default(autoincrement())
+  tournamentId Int        @map("tournament_id")
+  teamId       Int        @map("team_id")
+  tournament   Tournament @relation(fields: [tournamentId], references: [id], onDelete: Cascade)
+  team         Team       @relation(fields: [teamId], references: [id], onDelete: Cascade)
+
+  @@unique([tournamentId, teamId])
+  @@map("crickhub_tournaments_teams")
 }
 
 // A "member" covers both an accepted teammate and a pending invitation
@@ -151,13 +218,15 @@ model Team {
 model TeamMember {
   id        Int          @id @default(autoincrement())
   teamId    Int          @map("team_id")
-  userId    Int          @map("user_id")
+  userId    Int?         @map("user_id")
+  playerName String?      @map("player_name") @db.VarChar(100)
+  email     String?       @db.VarChar(150)
   role      MemberRole   @default(PLAYER)
   status    MemberStatus @default(ACTIVE)
   jerseyNo  Int?         @map("jersey_no")
   createdAt DateTime     @default(now()) @map("created_at")
   team      Team         @relation(fields: [teamId], references: [id], onDelete: Cascade)
-  user      User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  user      User?        @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@unique([teamId, userId])
   @@map("crickhub_teams_members")
